@@ -1,6 +1,10 @@
 # Asclepius — Provider Master Data Harmonization
 
-This Master Data Management (MDM) project takes in fragmented, inconsistent physician provider records from multiple legacy source systems (Acquired Clinic Alpha, Legacy HR DB, Old Billing System) and harmonizes them into a single, trusted **Golden Record** for each unique provider. Built entirely on Databricks, the project demonstrates a complete multi-layer MDM pipeline — from synthetic data generation through standardization, data-quality scoring, fuzzy-matching, survivorship, and golden record creation.
+Healthcare organizations often hold several conflicting records for the same physician across legacy systems. These duplicates cause billing errors and make the provider network less efficient. Asclepius is a Databricks-native Master Data Management (MDM) engine. It uses entity resolution to reconcile those records against the CMS NPI Registry and produce a single, trusted Golden Record for each practitioner.
+The pipeline uses deterministic rules for clear matches and probabilistic scoring for ambiguous ones. It is built to be accurate first and to automate only where it's safe:
+- Automatic resolution: About one third of entities are resolved into Golden Records with 100% accuracy.
+- Ranked review queue: The remaining records go to a quarantine table, sorted into High, Medium, and Low match likelihood. Data stewards can start with the strongest candidates instead of working through an unsorted backlog.
+
 
 ---
 
@@ -171,12 +175,37 @@ Survivorship rules determine which value "wins" when multiple records refer to t
 
 ## Key Business Decisions
 
+Building an MDM engine came down to a series of trade-offs. These are the decisions that shaped Asclepius most: what was chosen, what was set aside, and why.
 
-Standardization rules were applied **early in the Silver layer**, as soon as raw Bronze data landed rather than deferring cleanup to the Gold layer. Because every downstream consumer (data quality scoring, fuzzy matching, survivorship rules, golden record creation) operates on already-standardized data, each record is cleaned **once** instead of being re-cleaned at every downstream step. This early-cleanup strategy saves significant further processing down the road: matching logic compares normalized addresses and phones directly, without each stage having to handle formatting variations on its own.
+### 1. Standardize once, early, in Silver
+- **Decision:** Apply one coordinated set of standardization rules to every column in the Silver layer, so variants in addresses, street types, directionals, and phone formats are normalized by the same logic. Because the cleanup happens up front, every downstream step (matching, survivorship, and quality scoring) works from consistent values and needs far less cleanup of its own.
+- **Alternative considered:** Writing separate cleanup logic for each column as needed. This looks faster at first, but the same rule (for example, turning "North" into "N") ends up written in several places. When two columns normalize the same value differently, the matcher sees a difference that isn't real, and every column needs its own pass over the data.
+- **Why:** A single cleanup path keeps results consistent, puts each rule in one place to maintain, and avoids repeated passes over the data, which lowers compute cost across the pipeline.
 
+### 2. Match names within the same ZIP code
+- **Decision:** Group names by ZIP code and compare them only within each group, flagging pairs with a fuzzy-name score (`token_sort_ratio`) of 60 or higher.
+- **Alternatives considered:**
+  - Matching on name alone, at thresholds of 70 and 80. These flagged 91% and 61% of names as duplicates, a large variance.
+  - Comparing every name against every other name (an O(n²) scan) and discarding cross-ZIP pairs afterward.
+  - Distributing the comparisons across Spark with `applyInPandas`. It produced identical results but ran about 3x slower at current data volumes. **This would be a good option if the datasize outgrows quickly.**
+- **Why:** ZIP code made the process both more accurate and faster.
+  - **Accuracy:** Two physicians with similar names in different ZIP codes are rarely the same person. Requiring a shared ZIP supplies the precision, which lets a lenient name score of 60 catch real variants like typos and reordered names without flooding the results. 
+  - **Efficiency:** Comparing names only within a ZIP group cuts the work from every-name-against-every-name to the sum of each group's size squared, about 25x faster in testing. It also keeps the matcher's top-100 candidate limit filled with relevant same-ZIP names instead of distant look-alikes.
 
-The Silver cleanup was deliberately **synchronized**: standardization functions were designed so that different column variables (addresses, street types, directionals, phone formats) are aligned through a single coordinated set of rules. Instead of ad-hoc, per-column handling, all columns flow through the same aligned standardization logic and produce a consistent, uniform cleanup output. This synchronized design avoids redundant passes over the data; saving computation costs across the pipeline.
+### 3. Automate only the High-confidence matches (score ≥ 90)
+- **Decision:** Only High-confidence pairs create golden names automatically. Medium (80–89), Low (70–79), and Unknown matches go to manual review.
+- **Alternative considered:** Auto-resolving every pair above the matching threshold of 60.
+- **Why:** The match scores are concentrated near the top: the median is 92.3, and the middle half of pairs fall between 88.9 and 95.7. A cutoff of 90 still lets more than half of all pairs resolve automatically. The scores also have a long low tail that reaches down to 60.9, and that's where the ambiguous pairs are. Sending only that tail to review keeps the manual workload manageable.
 
+### 4. Pick the surviving name by frequency, then length
+- **Decision:** The most frequent spelling wins. If counts tie, the longer name wins. If counts and lengths both tie (for example, two equal-length typos), the record goes to quarantine table.
+- **Alternatives considered:** Recency-based survivorship, which I use for addresses instead, and source-system precedence; however, the source system data quality was not reliable to make this a viable option.
+- **Why:** A spelling that shows up repeatedly across sources is the strongest evidence of the correct value, and a longer form is usually the full name rather than a truncation. When neither rule produces a winner, a reviewer makes the call so the code doesn't have to pick arbitrarily.
+
+### 5. Weight completeness and uniqueness equally in the DQ score
+- **Decision:** `DQ_Score = 0.5 × (completeness + uniqueness)`. Completeness is the percentage of 8 critical MDM fields that are populated. Uniqueness is 100 minus 10 points for each duplicate flag (NPI, address, phone).
+- **Alternative considered:** A weighted composite that favors one dimension over the other. However, the ingested data carries only a limited set of fields, and that isn't enough evidence to justify favoring either dimension.
+- **Why:**  Equal weighting is the most defensible choice for now. The flat 10-point deductions are also a starting point that I plan to rebalance as more data becomes available.
 ---
 
 ## Notebooks & Components
